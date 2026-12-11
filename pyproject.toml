@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tlvision"
+version = "0.1.0"
+description = "Transfer learning on Oxford-IIIT Pet: linear probing vs. partial vs. full fine-tuning"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Mauro Simoes" }]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.2", "torchvision>=0.17", "matplotlib>=3.7", "numpy", "pillow"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[project.scripts]
+tlvision = "tlvision.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
