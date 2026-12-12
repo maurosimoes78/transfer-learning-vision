@@ -88,11 +88,8 @@ def run_experiment(config: RunConfig) -> dict:
     val_loader = make_loader(splits.val, config.batch_size, False, config.num_workers)
     test_loader = make_loader(splits.test, config.batch_size, False, config.num_workers)
 
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
     fit = trainer.fit(train_loader, val_loader, config.epochs)
     test = trainer.evaluate(test_loader)
-    peak_mb = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else 0.0
 
     metrics = {
         "run": config.run_name,
@@ -103,7 +100,6 @@ def run_experiment(config: RunConfig) -> dict:
         "train_samples": len(splits.train),
         "val_samples": len(splits.val),
         "test": asdict(test),
-        "peak_gpu_memory_mb": round(peak_mb, 1),
         **fit.to_dict(),
     }
     config.run_dir.mkdir(parents=True, exist_ok=True)

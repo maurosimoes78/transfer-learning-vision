@@ -22,6 +22,8 @@ class EpochMetrics:
     val_loss: float
     val_acc: float
     epoch_time_s: float
+    compute_time_s: float
+    peak_gpu_memory_mb: float
     lr: float
 
 
@@ -37,6 +39,7 @@ class EvalMetrics:
 class FitResult:
     history: list[EpochMetrics] = field(default_factory=list)
     train_time_s: float = 0.0
+    compute_time_s: float = 0.0
     best_val_acc: float = 0.0
     best_epoch: int = 0
 
@@ -58,6 +61,43 @@ class ConsoleObserver(EpochObserver):
             f"val_loss {metrics.val_loss:.4f}  val_acc {metrics.val_acc:.4f}  ({metrics.epoch_time_s:.1f}s)",
             flush=True,
         )
+
+
+class ComputeTimer:
+    """Accumulates the time spent in forward/backward/optimiser steps only.
+
+    On CUDA it records events around each step (no per-step synchronisation), so the
+    figure excludes data loading and is comparable across runs even when the input
+    pipeline is the bottleneck.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.cuda = device.type == "cuda"
+        self._pairs: list[tuple] = []
+        self._cpu_total = 0.0
+        self._start = None
+
+    def start(self) -> None:
+        if self.cuda:
+            self._start = torch.cuda.Event(enable_timing=True)
+            self._start.record()
+        else:
+            self._start = time.perf_counter()
+
+    def stop(self) -> None:
+        if self.cuda:
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self._pairs.append((self._start, end))
+        else:
+            self._cpu_total += time.perf_counter() - self._start
+
+    def total_s(self) -> float:
+        """Seconds accumulated so far; synchronises with the device first."""
+        if self.cuda:
+            torch.cuda.synchronize()
+            return sum(start.elapsed_time(end) for start, end in self._pairs) / 1000.0
+        return self._cpu_total
 
 
 class Trainer(ABC):
@@ -98,7 +138,9 @@ class Trainer(ABC):
         start = time.perf_counter()
         for epoch in range(1, epochs + 1):
             epoch_start = time.perf_counter()
-            train_loss, train_acc = self.train_epoch(train_loader, optimizer, scheduler)
+            memory_baseline = self._reset_peak_memory()
+            timer = ComputeTimer(self.device)
+            train_loss, train_acc = self.train_epoch(train_loader, optimizer, scheduler, timer)
             val = self.evaluate(val_loader)
             self._synchronize()
             metrics = EpochMetrics(
@@ -108,9 +150,12 @@ class Trainer(ABC):
                 val_loss=val.loss,
                 val_acc=val.top1,
                 epoch_time_s=time.perf_counter() - epoch_start,
+                compute_time_s=timer.total_s(),
+                peak_gpu_memory_mb=self._peak_memory_mb(memory_baseline),
                 lr=optimizer.param_groups[0]["lr"],
             )
             result.history.append(metrics)
+            result.compute_time_s += metrics.compute_time_s
             for observer in self.observers:
                 observer.on_epoch_end(metrics)
             if val.top1 > result.best_val_acc:
@@ -130,11 +175,12 @@ class Trainer(ABC):
         )
         return optimizer, scheduler
 
-    def train_epoch(self, loader: DataLoader, optimizer, scheduler) -> tuple[float, float]:
+    def train_epoch(self, loader: DataLoader, optimizer, scheduler, timer: ComputeTimer) -> tuple[float, float]:
         self.strategy.set_train_mode(self.model)
         total_loss, correct, seen = 0.0, 0, 0
         for images, targets in loader:
             images, targets = self._to_device(images, targets)
+            timer.start()
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(self.device.type, enabled=self.use_amp):
                 logits = self.model.network(images)
@@ -143,6 +189,7 @@ class Trainer(ABC):
             self.scaler.step(optimizer)
             self.scaler.update()
             scheduler.step()
+            timer.stop()
             total_loss += loss.item() * targets.size(0)
             correct += (logits.argmax(1) == targets).sum().item()
             seen += targets.size(0)
@@ -172,6 +219,19 @@ class Trainer(ABC):
     # ----- helpers -------------------------------------------------------------
     def _to_device(self, images: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return images.to(self.device, non_blocking=True), targets.to(self.device, non_blocking=True)
+
+    def _reset_peak_memory(self) -> int:
+        """Start a new peak-memory window; return the bytes already allocated."""
+        if self.device.type != "cuda":
+            return 0
+        torch.cuda.reset_peak_memory_stats(self.device)
+        return torch.cuda.memory_allocated(self.device)
+
+    def _peak_memory_mb(self, baseline: int) -> float:
+        """Peak extra memory allocated since :meth:`_reset_peak_memory`."""
+        if self.device.type != "cuda":
+            return 0.0
+        return (torch.cuda.max_memory_allocated(self.device) - baseline) / 2**20
 
     def _synchronize(self) -> None:
         if self.device.type == "cuda":
