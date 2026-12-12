@@ -7,12 +7,15 @@ by the tests and the smoke run.
 
 from __future__ import annotations
 
+import csv
+import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, Dataset, Subset
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets
 
 from .registry import Registry
@@ -39,23 +42,82 @@ class DatasetSource(ABC):
 DATASETS: Registry[type[DatasetSource]] = Registry("dataset")
 
 
+class ImageFileDataset(Dataset):
+    """``(path, label)`` pairs read from disk; cheap to pickle into loader workers."""
+
+    def __init__(self, samples: list[tuple[Path, int]], transform=None) -> None:
+        self.samples = samples
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int):
+        path, label = self.samples[index]
+        with Image.open(path) as img:
+            image = img.convert("RGB")
+        return (self.transform(image) if self.transform else image), label
+
+    @property
+    def labels(self) -> list[int]:
+        return [label for _, label in self.samples]
+
+
 @DATASETS.register("oxford_pet")
 class OxfordPetSource(DatasetSource):
     """Oxford-IIIT Pet, 37 cat and dog breeds (Parkhi et al., 2012).
 
-    The official ``trainval`` split is divided into train/validation with a seeded,
-    per-class split; the official ``test`` split is only used for the final score.
+    The official ``trainval`` (3,680 images) and ``test`` (3,669 images) splits are
+    fetched once from the Parquet export on the Hugging Face Hub and unpacked to
+    JPEG files. ``trainval`` is divided into train/validation with a seeded,
+    per-class split; ``test`` is only used for the final score.
     """
 
-    def load(self, root: Path, image_size: int, augmentation: str, seed: int, val_fraction: float) -> DataSplits:
-        def make(split: str, transform) -> datasets.OxfordIIITPet:
-            return datasets.OxfordIIITPet(root, split=split, transform=transform, download=True)
+    URL = "https://huggingface.co/datasets/timm/oxford-iiit-pet/resolve/main/data/{split}-00000-of-00001.parquet"
 
-        train_full = make("trainval", build_transform(image_size, augmentation))
-        val_full = make("trainval", build_transform(image_size))
-        test = make("test", build_transform(image_size))
-        train_idx, val_idx = stratified_split(train_full._labels, val_fraction, seed)
-        return DataSplits(Subset(train_full, train_idx), Subset(val_full, val_idx), test, list(train_full.classes))
+    def load(self, root: Path, image_size: int, augmentation: str, seed: int, val_fraction: float) -> DataSplits:
+        base = Path(root) / "oxford_pet"
+        trainval, class_names = self._prepare(base, "train")
+        test, _ = self._prepare(base, "test")
+        train_idx, val_idx = stratified_split([label for _, label in trainval], val_fraction, seed)
+        return DataSplits(
+            train=ImageFileDataset([trainval[i] for i in train_idx], build_transform(image_size, augmentation)),
+            val=ImageFileDataset([trainval[i] for i in val_idx], build_transform(image_size)),
+            test=ImageFileDataset(test, build_transform(image_size)),
+            class_names=class_names,
+        )
+
+    def _prepare(self, base: Path, split: str) -> tuple[list[tuple[Path, int]], list[str]]:
+        image_dir = base / "images"
+        index_file = base / f"{split}.csv"
+        if not index_file.exists():
+            parquet = base / f"{split}.parquet"
+            if not parquet.exists():
+                base.mkdir(parents=True, exist_ok=True)
+                print(f"downloading Oxford-IIIT Pet ({split}) to {parquet}", flush=True)
+                urllib.request.urlretrieve(self.URL.format(split=split), parquet)
+            self._unpack(parquet, image_dir, index_file)
+        rows = list(csv.reader(index_file.read_text().splitlines()))
+        samples = [(image_dir / f"{image_id}.jpg", int(label)) for image_id, label in rows]
+        names = {int(label): _breed_name(image_id) for image_id, label in rows}
+        return samples, [names[i] for i in sorted(names)]
+
+    @staticmethod
+    def _unpack(parquet: Path, image_dir: Path, index_file: Path) -> None:
+        import pyarrow.parquet as pq
+
+        image_dir.mkdir(parents=True, exist_ok=True)
+        table = pq.read_table(parquet, columns=["image", "label", "image_id"]).to_pylist()
+        lines = []
+        for row in table:
+            (image_dir / f"{row['image_id']}.jpg").write_bytes(row["image"]["bytes"])
+            lines.append(f"{row['image_id']},{row['label']}")
+        index_file.write_text("\n".join(lines) + "\n")
+
+
+def _breed_name(image_id: str) -> str:
+    """``"american_bulldog_138"`` -> ``"American Bulldog"``."""
+    return " ".join(word.capitalize() for word in image_id.rsplit("_", 1)[0].split("_"))
 
 
 @DATASETS.register("synthetic")
@@ -110,7 +172,9 @@ def make_loader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
-        persistent_workers=num_workers > 0,
+        # Only the training loader is iterated every epoch; keeping its workers alive
+        # avoids re-spawning them, while eval loaders release theirs after each pass.
+        persistent_workers=shuffle and num_workers > 0,
         worker_init_fn=seed_worker,
         generator=generator,
     )
