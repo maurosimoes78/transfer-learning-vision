@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--backbones", nargs="+", default=["resnet18", "mobilenet_v3_large"])
     compare.add_argument("--strategies", nargs="+", default=["linear_probe", "partial", "full"])
     compare.add_argument("--report-dir", default="docs")
+    compare.add_argument("--skip-existing", action="store_true", help="keep runs that already have metrics")
 
     evaluate = sub.add_parser("evaluate", help="score a checkpoint on the test split")
     _add_run_options(evaluate)
@@ -73,7 +74,11 @@ def main(argv: list[str] | None = None) -> int:
         base = _config_from(args)
         for backbone in args.backbones:
             for strategy in args.strategies:
-                run_experiment(replace(base, backbone=backbone, strategy=strategy))
+                config = replace(base, backbone=backbone, strategy=strategy)
+                if args.skip_existing and (config.run_dir / "metrics.json").exists():
+                    print(f"[{config.run_name}] skipped: metrics already present", flush=True)
+                    continue
+                run_experiment(config)
         print(write_report(Path(base.output_dir), Path(args.report_dir)))
     elif args.command == "evaluate":
         metrics = evaluate_checkpoint(args.checkpoint, _config_from(args))
