@@ -155,7 +155,7 @@ class Trainer(ABC):
         for images, targets in loader:
             images, targets = self._to_device(images, targets)
             with torch.autocast(self.device.type, enabled=self.use_amp):
-                logits = self.model.network(images)
+                logits = self.model.network(images).float()
                 loss = self.compute_loss(logits, targets)
             k = min(5, logits.size(1))
             topk = logits.topk(k, dim=1).indices
