@@ -34,6 +34,9 @@ def test_run_writes_metrics_and_checkpoint(config):
     assert (config.run_dir / "model.pt").exists()
     assert len(saved["history"]) == 2
     assert saved["trainable_params"] == metrics["trainable_params"] < saved["total_params"]
+    assert 0.0 < saved["compute_time_s"] <= saved["train_time_s"]
+    assert all(h["compute_time_s"] > 0 for h in saved["history"])
+    assert all(h["peak_gpu_memory_mb"] == 0.0 for h in saved["history"])  # CPU run
     assert 0.0 <= saved["test"]["top1"] <= saved["test"]["top5"] <= 1.0
 
 
@@ -64,6 +67,15 @@ def test_cli_train_predict_and_report(config, tmp_path, capsys):
 
     out = tmp_path / "report"
     assert main(["report", "--runs-dir", runs, "--out-dir", str(out)]) == 0
-    expected = {"results.md", "val_accuracy.png", "train_loss.png", "accuracy_vs_time.png"}
-    assert {p.name for p in out.iterdir()} == expected
+    assert {p.name for p in out.iterdir()} == {"results.md", "figures"}
+    expected = {"val_accuracy.png", "train_loss.png", "accuracy_vs_time.png"}
+    assert {p.name for p in (out / "figures").iterdir()} == expected
     assert "linear probe" in (out / "results.md").read_text()
+
+
+def test_steady_state_skips_the_warm_up_epoch():
+    from tlvision.reporting import steady_state
+
+    run = {"history": [{"t": 50.0}, {"t": 2.0}, {"t": 3.0}, {"t": 2.5}]}
+    assert steady_state(run, "t") == 2.5
+    assert steady_state({"history": [{"t": 4.0}]}, "t") == 4.0
